@@ -120,19 +120,18 @@ env:
 jobs:
   # ── macOS（双架构并行编译 → 合并通用安装包）────────────────────
   # 原先单 job 跑 `--target universal-apple-darwin` 会在一台机器上串行编两遍
-  # Rust（arm64 + x64，共 25~34 分钟）。改为拆成两台 macos-26 并行各自编译，
-  # 再由下面的 macos job 用 lipo 合并并通过 tauri bundle 打出同一个 universal.dmg，
+  # Rust（arm64 + x64，共 25~34 分钟）。改为拆成两台并行各自编译，再由下面的
+  # macos job 用 lipo 合并并通过 tauri bundle 打出同一个 universal.dmg，
   # 产物名、包结构与用户下载体验完全不变，总耗时缩短近一半。
   macos-build:
     name: macos-build (${{ matrix.arch }})
-    # 标签写死 macos-26 而不是 macos-latest：两者当前都指向 macOS 26 arm64，
-    # 但 macos-latest 这个通配标签在 arm64 池子里排队极久 —— 实测连续三次等待
-    # 约 15 分钟后被 cancelled，runner_name 始终为空（GitHub 注解只提示
-    # 「arm64 runners may experience longer queue times」）。同一批构建里 iOS
-    # job 用 macos-26 就分到了机器，因此这里跟它保持一致。
-    runs-on: macos-26
+    # 使用 macos-15-intel 避开 macos-latest / macos-26 所在的 arm64 拥堵池：
+    # GitHub 将 macos-latest 指向 macos-26 后，arm64 池高峰期常连续排队
+    # 15 分钟抢不到机器直接失败；Intel 池是独立物理机群（4 核 14 GB 内存、
+    # 服役至 2027 年秋），Xcode 工具链原生支持双架构交叉编译。
+    runs-on: macos-15-intel
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - arch: arm64
@@ -163,7 +162,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop-tauri/src-tauri -> ../../target
-          key: ${{ matrix.target }}
+          key: intel-${{ matrix.target }}
 
       - name: 安装桌面端依赖
         run: npm --prefix desktop-tauri ci
@@ -185,7 +184,7 @@ jobs:
 
   macos:
     needs: [macos-build]
-    runs-on: macos-26
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
         with:
@@ -683,7 +682,8 @@ jobs:
   # 1.0 / 1，保证与 tag 逐字一致（beta 后缀也能带上）。CFBundleVersion 只允许
   # 数字与点，所以预发布后缀只进 MARKETING_VERSION，build number 用折算整数。
   ios:
-    runs-on: macos-26
+    # Capacitor 8 需要 Xcode 26+，选用 macos-26-intel 兼顾 Xcode 26 与独立 Intel 池
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v7
         with:
