@@ -1,0 +1,853 @@
+name: Test Build
+
+# 按需构建测试安装包（只上传 workflow artifact，绝不发版）。
+#
+# ── 与正式发版彻底隔离 ────────────────────────────────────────
+#   · 工作流名称为 `Test Build`（不是 `Release`），`publish-installers.yml` 不会触发；
+#   · 派发事件类型为 `test-build`（不是 `release`），`docker.yml` 不会触发；
+#   · 权限收窄为 `contents: read`，技术上不可能建 Release、打 tag 或推送镜像；
+#   · 产物名称统一带 `test-` 前缀且仅保留 7 天，避免与正式发布产物混淆或堆积。
+#
+# ── 触发方式 ──────────────────────────────────────────────────
+#   1. 主仓库 `aimod-cc/Agent2API` 的 `Test Build` 手动触发并派发过来（推荐）；
+#   2. 直接在本仓库 Actions 页面手动触发（同样支持按平台勾选）。
+#
+# 各平台具体编译细节与签名 secret 说明与 `release.yml` 保持一致。
+
+on:
+  repository_dispatch:
+    types: [test-build]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '主仓库分支、提交 SHA 或标签（默认 beta）'
+        required: true
+        default: 'beta'
+        type: string
+      all_platforms:
+        description: '构建全部平台（勾选后忽略以下单项开关）'
+        required: false
+        default: false
+        type: boolean
+      windows:
+        description: 'Windows 桌面端安装包（.exe）'
+        required: false
+        default: true
+        type: boolean
+      linux_server_amd64:
+        description: 'Linux 服务端（amd64，.tar.gz）'
+        required: false
+        default: true
+        type: boolean
+      linux_server_arm64:
+        description: 'Linux 服务端（arm64，.tar.gz）'
+        required: false
+        default: false
+        type: boolean
+      macos:
+        description: 'macOS 桌面端通用安装包（.dmg）'
+        required: false
+        default: false
+        type: boolean
+      linux_desktop:
+        description: 'Linux 桌面端安装包（.deb + .AppImage）'
+        required: false
+        default: false
+        type: boolean
+      windows_server:
+        description: 'Windows 服务端（amd64，.zip）'
+        required: false
+        default: false
+        type: boolean
+      android:
+        description: 'Android 手机端安装包（.apk）'
+        required: false
+        default: false
+        type: boolean
+      ios:
+        description: 'iOS 手机端安装包（.ipa）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  RUST_BACKTRACE: 1
+  SOURCE_REPO: aimod-cc/Agent2API
+
+jobs:
+  plan:
+    name: 解析测试构建目标
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      targets_label: ${{ steps.resolve.outputs.targets_label }}
+      macos: ${{ steps.resolve.outputs.macos }}
+      windows: ${{ steps.resolve.outputs.windows }}
+      linux_desktop: ${{ steps.resolve.outputs.linux_desktop }}
+      linux_server: ${{ steps.resolve.outputs.linux_server }}
+      linux_server_matrix: ${{ steps.resolve.outputs.linux_server_matrix }}
+      windows_server: ${{ steps.resolve.outputs.windows_server }}
+      android: ${{ steps.resolve.outputs.android }}
+      ios: ${{ steps.resolve.outputs.ios }}
+    steps:
+      - name: 校验源码提交并计算平台清单
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PAYLOAD_REF: ${{ github.event.client_payload.ref }}
+          PAYLOAD_SHA: ${{ github.event.client_payload.sha }}
+          PAYLOAD_TARGETS: ${{ github.event.client_payload.targets }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
+          INPUT_ALL: ${{ github.event.inputs.all_platforms }}
+          INPUT_WINDOWS: ${{ github.event.inputs.windows }}
+          INPUT_LINUX_SERVER_AMD64: ${{ github.event.inputs.linux_server_amd64 }}
+          INPUT_LINUX_SERVER_ARM64: ${{ github.event.inputs.linux_server_arm64 }}
+          INPUT_MACOS: ${{ github.event.inputs.macos }}
+          INPUT_LINUX_DESKTOP: ${{ github.event.inputs.linux_desktop }}
+          INPUT_WINDOWS_SERVER: ${{ github.event.inputs.windows_server }}
+          INPUT_ANDROID: ${{ github.event.inputs.android }}
+          INPUT_IOS: ${{ github.event.inputs.ios }}
+        run: |
+          set -euo pipefail
+
+          macos=false
+          windows=false
+          linux_desktop=false
+          linux_server_amd64=false
+          linux_server_arm64=false
+          windows_server=false
+          android=false
+          ios=false
+
+          if [[ "$EVENT_NAME" == "repository_dispatch" ]]; then
+            REF="${PAYLOAD_REF:-beta}"
+            SHA="${PAYLOAD_SHA:-}"
+            TARGETS_RAW="${PAYLOAD_TARGETS:-}"
+            IFS=',' read -r -a TOKENS <<<"$TARGETS_RAW"
+            for tok in "${TOKENS[@]}"; do
+              tok="${tok// /}"
+              case "$tok" in
+                "") ;;
+                all)
+                  macos=true
+                  windows=true
+                  linux_desktop=true
+                  linux_server_amd64=true
+                  linux_server_arm64=true
+                  windows_server=true
+                  android=true
+                  ios=true
+                  ;;
+                macos) macos=true ;;
+                windows) windows=true ;;
+                linux-desktop) linux_desktop=true ;;
+                linux-server-amd64) linux_server_amd64=true ;;
+                linux-server-arm64) linux_server_arm64=true ;;
+                windows-server) windows_server=true ;;
+                android) android=true ;;
+                ios) ios=true ;;
+                *)
+                  echo "::error::不支持的构建目标: $tok"
+                  exit 1
+                  ;;
+              esac
+            done
+          else
+            REF="${INPUT_REF:-beta}"
+            SHA=""
+            if [[ "$INPUT_ALL" == "true" ]]; then
+              macos=true
+              windows=true
+              linux_desktop=true
+              linux_server_amd64=true
+              linux_server_arm64=true
+              windows_server=true
+              android=true
+              ios=true
+            else
+              [[ "$INPUT_MACOS" == "true" ]] && macos=true
+              [[ "$INPUT_WINDOWS" == "true" ]] && windows=true
+              [[ "$INPUT_LINUX_DESKTOP" == "true" ]] && linux_desktop=true
+              [[ "$INPUT_LINUX_SERVER_AMD64" == "true" ]] && linux_server_amd64=true
+              [[ "$INPUT_LINUX_SERVER_ARM64" == "true" ]] && linux_server_arm64=true
+              [[ "$INPUT_WINDOWS_SERVER" == "true" ]] && windows_server=true
+              [[ "$INPUT_ANDROID" == "true" ]] && android=true
+              [[ "$INPUT_IOS" == "true" ]] && ios=true
+            fi
+          fi
+
+          if [[ "$REF" == *".."* ]] || ! [[ "$REF" =~ ^[A-Za-z0-9._/@+-]+$ ]]; then
+            echo "::error::无效的 git ref: $REF"
+            exit 1
+          fi
+
+          if [[ -n "$SHA" ]]; then
+            if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::无效的提交 SHA: $SHA"
+              exit 1
+            fi
+          else
+            SHA="$(gh api "repos/$SOURCE_REPO/commits/$REF" --jq '.sha')"
+            if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::无法在 $SOURCE_REPO 解析引用 $REF 的提交"
+              exit 1
+            fi
+          fi
+
+          linux_server=false
+          arch_items=()
+          if [[ "$linux_server_amd64" == "true" ]]; then
+            linux_server=true
+            arch_items+=("\"amd64\"")
+          fi
+          if [[ "$linux_server_arm64" == "true" ]]; then
+            linux_server=true
+            arch_items+=("\"arm64\"")
+          fi
+          if [[ "${#arch_items[@]}" -eq 0 ]]; then
+            # 矩阵不能为空数组，未启用时给占位值并由 job 级 if 跳过
+            linux_server_matrix='["amd64"]'
+          else
+            linux_server_matrix="[$(IFS=,; echo "${arch_items[*]}")]"
+          fi
+
+          labels=()
+          [[ "$windows" == "true" ]] && labels+=("Windows 桌面端")
+          [[ "$linux_server_amd64" == "true" ]] && labels+=("Linux 服务端 amd64")
+          [[ "$linux_server_arm64" == "true" ]] && labels+=("Linux 服务端 arm64")
+          [[ "$macos" == "true" ]] && labels+=("macOS 桌面端")
+          [[ "$linux_desktop" == "true" ]] && labels+=("Linux 桌面端")
+          [[ "$windows_server" == "true" ]] && labels+=("Windows 服务端")
+          [[ "$android" == "true" ]] && labels+=("Android APK")
+          [[ "$ios" == "true" ]] && labels+=("iOS IPA")
+
+          if [[ "${#labels[@]}" -eq 0 ]]; then
+            echo "::error::请至少选择一个构建平台"
+            exit 1
+          fi
+
+          short_sha="${SHA:0:8}"
+          targets_label="$(IFS=','; echo "${labels[*]}" | sed 's/,/、/g')"
+
+          {
+            echo "ref=$REF"
+            echo "sha=$SHA"
+            echo "short_sha=$short_sha"
+            echo "targets_label=$targets_label"
+            echo "macos=$macos"
+            echo "windows=$windows"
+            echo "linux_desktop=$linux_desktop"
+            echo "linux_server=$linux_server"
+            echo "linux_server_matrix=$linux_server_matrix"
+            echo "windows_server=$windows_server"
+            echo "android=$android"
+            echo "ios=$ios"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "测试构建目标已锁定：$SOURCE_REPO @ $REF ($short_sha)"
+          echo "本次构建平台：$targets_label"
+
+  # ── macOS（双架构并行编译 → 合并通用安装包）────────────────────
+  macos-build:
+    name: macos-build (${{ matrix.arch }})
+    needs: [plan]
+    if: needs.plan.outputs.macos == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/package-lock.json
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+          key: intel-${{ matrix.target }}
+
+      - name: 安装桌面端依赖
+        run: npm --prefix desktop-tauri ci
+
+      - name: 编译 macOS 可执行文件（${{ matrix.arch }}）
+        run: npm --prefix desktop-tauri run build -- --no-bundle --target ${{ matrix.target }}
+
+      - name: 上传单架构可执行文件
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-macos-bin-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/agent2api
+          if-no-files-found: error
+          retention-days: 1
+
+  macos:
+    needs: [plan, macos-build]
+    if: needs.plan.outputs.macos == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/package-lock.json
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 下载 arm64 可执行文件
+        uses: actions/download-artifact@v8
+        with:
+          name: test-macos-bin-arm64
+          path: macos-bins/arm64
+
+      - name: 下载 x64 可执行文件
+        uses: actions/download-artifact@v8
+        with:
+          name: test-macos-bin-x64
+          path: macos-bins/x64
+
+      - name: 合并通用可执行文件（lipo）
+        run: |
+          set -euo pipefail
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create \
+            -output target/universal-apple-darwin/release/agent2api \
+            macos-bins/arm64/agent2api \
+            macos-bins/x64/agent2api
+          chmod +x target/universal-apple-darwin/release/agent2api
+          lipo -info target/universal-apple-darwin/release/agent2api
+
+      - name: 安装桌面端依赖
+        run: npm --prefix desktop-tauri ci
+
+      - name: 打包 macOS 通用安装包
+        working-directory: desktop-tauri
+        run: ./node_modules/.bin/tauri bundle --target universal-apple-darwin --ci
+
+      - name: 上传测试产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-macos-universal
+          path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  # ── Windows 桌面端 ───────────────────────────────────────────
+  windows:
+    needs: [plan]
+    if: needs.plan.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/package-lock.json
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+
+      - name: 安装桌面端依赖
+        run: npm --prefix desktop-tauri ci
+
+      - name: 构建 Windows 安装包
+        run: npm --prefix desktop-tauri run build
+
+      - name: 上传测试产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-windows-nsis
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # ── Linux 桌面端（deb + AppImage）────────────────────────────
+  linux-desktop:
+    needs: [plan]
+    if: needs.plan.outputs.linux_desktop == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/package-lock.json
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+
+      - name: 安装 Linux 构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            build-essential
+          pkg-config --modversion webkit2gtk-4.1 gtk+-3.0 ayatana-appindicator3-0.1
+
+      - name: 安装桌面端依赖
+        run: npm --prefix desktop-tauri ci
+
+      - name: 构建 Linux 桌面端安装包
+        run: npm --prefix desktop-tauri run build -- --config src-tauri/tauri.linux.conf.json
+
+      - name: 上传测试产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-linux-desktop
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  # ── Linux 服务端包（amd64 / arm64 按需构建）──────────────────
+  linux-server:
+    name: linux-server (${{ matrix.arch }})
+    needs: [plan]
+    if: needs.plan.outputs.linux_server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.plan.outputs.linux_server_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: 设置 buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: 构建服务端包
+        run: |
+          docker buildx build \
+            --platform linux/${{ matrix.arch }} \
+            --target bundle \
+            --output type=local,dest=out \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            .
+
+      - name: 打包并生成校验和
+        run: |
+          name="agent2api-server-linux-${{ matrix.arch }}.tar.gz"
+          mkdir -p dist stage
+          rm -rf stage/pkg
+          mkdir -p stage/pkg
+          cp -r out/bundle/agent2api-server out/bundle/ui stage/pkg/
+          cp packaging/linux/install.sh \
+             packaging/linux/agent2api.service \
+             packaging/linux/agent2api.env.example stage/pkg/
+          tar -C stage/pkg -czf "dist/$name" agent2api-server ui \
+            install.sh agent2api.service agent2api.env.example
+          ( cd dist && sha256sum "$name" > "$name.sha256" )
+          cat "dist/$name.sha256"
+          ls -lh dist
+
+      - name: 上传测试产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-linux-server-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ── Windows 服务端包 ─────────────────────────────────────────
+  windows-server:
+    needs: [plan]
+    if: needs.plan.outputs.windows_server == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+
+      - name: 构建服务端
+        working-directory: desktop-tauri/src-tauri
+        run: cargo build --release -p agent2api-server --bin agent2api-server
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          $name = "agent2api-server-windows-amd64"
+          $stage = "stage/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target/release/agent2api-server.exe" "$stage/"
+          Copy-Item -Recurse "desktop-tauri/ui" "$stage/ui"
+          Copy-Item "packaging/windows/install-service.ps1" "$stage/"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip" -Force
+
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: 上传测试产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-windows-server-amd64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ── Android APK（Capacitor）──────────────────────────────────
+  android:
+    needs: [plan]
+    if: needs.plan.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            desktop-tauri/ui-kit/package-lock.json
+            desktop-tauri/mobile/package-lock.json
+
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 设置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: 安装依赖
+        run: |
+          npm --prefix desktop-tauri/ui-kit ci
+          npm --prefix desktop-tauri/mobile ci
+
+      - name: 还原 APK 签名密钥
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$ANDROID_KEYSTORE_BASE64" ]   || missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$ANDROID_KEY_ALIAS" ]         || missing="$missing ANDROID_KEY_ALIAS"
+          [ -n "$ANDROID_KEY_PASSWORD" ]      || missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::缺少 secret:$missing"
+            exit 1
+          fi
+
+          cd desktop-tauri/mobile/android
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > agent2api-release.jks
+          printf 'storeFile=../agent2api-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" \
+            > keystore.properties
+
+      - name: 构建 APK
+        run: |
+          cd desktop-tauri/mobile/android
+          sed -i '/^org\.gradle\.java\.home=/d' gradle.properties
+          sed -i 's|^distributionUrl=.*|distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip|' \
+            gradle/wrapper/gradle-wrapper.properties
+          chmod +x gradlew
+          cd ..
+          npm run build:apk
+          cd android
+          ./gradlew assembleRelease --no-daemon
+
+      - name: 打包并生成校验和
+        run: |
+          version="$(node -p "require('./desktop-tauri/mobile/package.json').version")"
+          src="desktop-tauri/mobile/android/app/build/outputs/apk/release/app-release.apk"
+          [ -f "$src" ] || { echo "::error::没有产出 $src"; exit 1; }
+
+          mkdir -p dist
+          cp "$src" "dist/Agent2API-$version.apk"
+          ( cd dist && sha256sum "Agent2API-$version.apk" > "Agent2API-$version.apk.sha256" )
+          ls -lh dist
+          cat "dist/Agent2API-$version.apk.sha256"
+
+      - name: 上传测试产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-android-apk
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ── iOS IPA（Capacitor）───────────────────────────────────────
+  ios:
+    needs: [plan]
+    if: needs.plan.outputs.ios == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            desktop-tauri/ui-kit/package-lock.json
+            desktop-tauri/mobile/package-lock.json
+
+      - name: 确认 Xcode 版本
+        run: |
+          xcodebuild -version
+          major="$(xcodebuild -version | head -1 | sed -E 's/Xcode ([0-9]+).*/\1/')"
+          if [ "$major" -lt 26 ]; then
+            echo "::error::需要 Xcode 26.0+（Capacitor 8 的要求），当前是 $major"
+            exit 1
+          fi
+
+      - name: 安装依赖
+        run: |
+          npm --prefix desktop-tauri/ui-kit ci
+          npm --prefix desktop-tauri/mobile ci
+
+      - name: 构建 Web 产物并同步到 iOS 工程
+        run: cd desktop-tauri/mobile && npm run build:ios
+
+      - name: 解析版本号
+        id: version
+        run: |
+          cd desktop-tauri/mobile
+          version="$(node -p "require('./package.json').version")"
+          build="$(node -p "
+            const v = require('./package.json').version.split('-')[0].split('.');
+            String(Number(v[0]) * 10000 + Number(v[1]) * 100 + Number(v[2] || 0));
+          ")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      - name: 还原 iOS 签名材料
+        id: signing
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          if [ -z "$IOS_CERTIFICATE_BASE64" ] || [ -z "$IOS_CERTIFICATE_PASSWORD" ] \
+             || [ -z "$IOS_PROVISIONING_PROFILE" ] || [ -z "$IOS_TEAM_ID" ]; then
+            echo "::notice::未配置 iOS 签名 secret，产出未签名 IPA（可用 AltStore / SideStore 重签安装）"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          security create-keychain -p "" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "" "$KEYCHAIN"
+
+          echo "$IOS_CERTIFICATE_BASE64" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$IOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$IOS_PROVISIONING_PROFILE" | base64 -d \
+            > "$HOME/Library/MobileDevice/Provisioning Profiles/profile.mobileprovision"
+
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: 构建未签名 Archive
+        run: |
+          cd desktop-tauri/mobile/ios/App
+          xcodebuild \
+            -project App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+          app="$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app"
+          [ -d "$app" ] || { echo "::error::Archive 里没有 App.app"; exit 1; }
+
+      - name: 打包 IPA
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          app="$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app"
+          mkdir -p dist
+
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>teamID</key>
+            <string>${{ secrets.IOS_TEAM_ID }}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>uploadSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+
+            xcodebuild -exportArchive \
+              -archivePath "$RUNNER_TEMP/App.xcarchive" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$RUNNER_TEMP/export"
+
+            src="$(find "$RUNNER_TEMP/export" -maxdepth 1 -name '*.ipa' | head -1)"
+            [ -n "$src" ] || { echo "::error::导出目录里没有 .ipa"; exit 1; }
+            cp "$src" "dist/Agent2API-$version.ipa"
+          else
+            mkdir -p "$RUNNER_TEMP/Payload"
+            cp -R "$app" "$RUNNER_TEMP/Payload/"
+            ( cd "$RUNNER_TEMP" && zip -qry "$GITHUB_WORKSPACE/dist/Agent2API-$version.ipa" Payload )
+          fi
+
+          ( cd dist && shasum -a 256 "Agent2API-$version.ipa" > "Agent2API-$version.ipa.sha256" )
+          ls -lh dist
+
+      - name: 上传测试产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-ios-ipa
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ── 汇总说明（纯展示，不做任何发布动作）──────────────────────
+  summary:
+    name: 测试构建结果汇总
+    needs: [plan, macos-build, macos, windows, linux-desktop, linux-server, windows-server, android, ios]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 写入运行摘要
+        env:
+          REF: ${{ needs.plan.outputs.ref }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          TARGETS_LABEL: ${{ needs.plan.outputs.targets_label }}
+          RES_WINDOWS: ${{ needs.windows.result }}
+          RES_LINUX_SERVER: ${{ needs.linux-server.result }}
+          RES_MACOS_BUILD: ${{ needs.macos-build.result }}
+          RES_MACOS: ${{ needs.macos.result }}
+          RES_LINUX_DESKTOP: ${{ needs.linux-desktop.result }}
+          RES_WINDOWS_SERVER: ${{ needs.windows-server.result }}
+          RES_ANDROID: ${{ needs.android.result }}
+          RES_IOS: ${{ needs.ios.result }}
+        run: |
+          macos_status="${RES_MACOS}"
+          if [[ "${RES_MACOS_BUILD}" == "failure" || "${RES_MACOS_BUILD}" == "cancelled" ]]; then
+            macos_status="${RES_MACOS_BUILD}"
+          fi
+          {
+            echo "## 测试安装包构建完成（未发版）"
+            echo ""
+            echo "- **源码来源**：\`${SOURCE_REPO}\` @ \`${REF}\` (\`${SHORT_SHA}\`)"
+            echo "- **本次选择**：${TARGETS_LABEL}"
+            echo "- **发版状态**：仅生成测试附件，未创建 Release、未同步官网/CDN、未推送 Docker 镜像"
+            echo "- **下载方式**：直接在本页面底部 **Artifacts** 区下载对应安装包（保留 7 天后自动清理）"
+            echo ""
+            echo "| 平台任务 | 状态 |"
+            echo "|---|---|"
+            echo "| Windows 桌面端（\`test-windows-nsis\`） | \`${RES_WINDOWS}\` |"
+            echo "| Linux 服务端（\`test-linux-server-*\`） | \`${RES_LINUX_SERVER}\` |"
+            echo "| macOS 桌面端（\`test-macos-universal\`） | \`${macos_status}\` |"
+            echo "| Linux 桌面端（\`test-linux-desktop\`） | \`${RES_LINUX_DESKTOP}\` |"
+            echo "| Windows 服务端（\`test-windows-server-amd64\`） | \`${RES_WINDOWS_SERVER}\` |"
+            echo "| Android 手机端（\`test-android-apk\`） | \`${RES_ANDROID}\` |"
+            echo "| iOS 手机端（\`test-ios-ipa\`） | \`${RES_IOS}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
