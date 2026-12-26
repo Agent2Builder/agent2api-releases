@@ -240,6 +240,13 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          # 未配置的 GitHub Secret 会被导出为空串；tauri-bundler 使用 var_os() 判断变量是否存在，
+          # 空串会误触发安全钥匙串导入（SecKeychainItemImport）或公证流程，必须先清理空值。
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!var:-}" ]; then
+              unset "$var"
+            fi
+          done
           BUNDLE_ARGS=(--target universal-apple-darwin --ci)
           if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
             echo "检测到正式 Apple 证书，执行 Developer ID 签名与公证流程"
