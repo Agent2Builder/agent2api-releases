@@ -107,6 +107,16 @@ on:
         description: '主仓库的 git ref（tag 或分支）'
         required: true
         type: string
+      targets:
+        description: '构建平台：all 全部，或逗号组合（macos / macos-bundle / windows / linux-desktop / linux-server / windows-server / android / ios）'
+        required: false
+        default: 'all'
+        type: string
+      macos_bins_run_id:
+        description: '可选：当 targets 含 macos-bundle 时，复用该历史 Release 构建的 macos-bin-{arm64,x64}（跳过双架构重编，约 2 分钟出 dmg）'
+        required: false
+        default: ''
+        type: string
       publish:
         description: '（已停用：发布由 publish-installers.yml 负责，本开关不再生效；保留只为兼容既有手动触发命令）'
         required: false
@@ -120,6 +130,99 @@ env:
   REF: ${{ github.event.client_payload.ref || github.event.inputs.ref }}
 
 jobs:
+  plan:
+    name: 解析构建平台清单
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos_build: ${{ steps.resolve.outputs.macos_build }}
+      macos_bundle: ${{ steps.resolve.outputs.macos_bundle }}
+      macos_bins_run_id: ${{ steps.resolve.outputs.macos_bins_run_id }}
+      windows: ${{ steps.resolve.outputs.windows }}
+      linux_desktop: ${{ steps.resolve.outputs.linux_desktop }}
+      linux_server: ${{ steps.resolve.outputs.linux_server }}
+      windows_server: ${{ steps.resolve.outputs.windows_server }}
+      android: ${{ steps.resolve.outputs.android }}
+      ios: ${{ steps.resolve.outputs.ios }}
+    steps:
+      - name: 校验并展开构建目标
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_TARGETS: ${{ github.event.inputs.targets || 'all' }}
+          MACOS_BINS_RUN_ID: ${{ github.event.inputs.macos_bins_run_id || '' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          event = os.environ["EVENT_NAME"]
+          raw = "all" if event == "repository_dispatch" else (os.environ.get("RAW_TARGETS", "all").strip() or "all")
+          bins_run_id = "" if event == "repository_dispatch" else os.environ.get("MACOS_BINS_RUN_ID", "").strip()
+
+          if bins_run_id and not re.fullmatch(r"[0-9]{1,20}", bins_run_id):
+              print(f"::error::macos_bins_run_id 必须为纯数字构建编号：{bins_run_id}", file=sys.stderr)
+              sys.exit(1)
+
+          flags = {
+              "macos_build": False,
+              "macos_bundle": False,
+              "windows": False,
+              "linux_desktop": False,
+              "linux_server": False,
+              "windows_server": False,
+              "android": False,
+              "ios": False,
+          }
+
+          tokens = [t.strip().lower() for t in re.split(r"[\s,]+", raw) if t.strip()]
+          if not tokens or "all" in tokens:
+              for k in flags:
+                  flags[k] = True
+              if bins_run_id:
+                  flags["macos_build"] = False
+          else:
+              allowed = {
+                  "macos", "macos-bundle", "windows", "linux-desktop",
+                  "linux-server", "windows-server", "android", "ios",
+              }
+              unknown = [t for t in tokens if t not in allowed]
+              if unknown:
+                  print(f"::error::targets 包含未识别平台：{', '.join(unknown)}（可选：all 或 {', '.join(sorted(allowed))}）", file=sys.stderr)
+                  sys.exit(1)
+              if "macos" in tokens:
+                  flags["macos_build"] = True
+                  flags["macos_bundle"] = True
+              if "macos-bundle" in tokens:
+                  if not bins_run_id:
+                      print("::error::targets 选择 macos-bundle 时必须提供 macos_bins_run_id（已有双架构二进制的构建编号）", file=sys.stderr)
+                      sys.exit(1)
+                  flags["macos_build"] = False
+                  flags["macos_bundle"] = True
+              for key, name in [
+                  ("windows", "windows"),
+                  ("linux-desktop", "linux_desktop"),
+                  ("linux-server", "linux_server"),
+                  ("windows-server", "windows_server"),
+                  ("android", "android"),
+                  ("ios", "ios"),
+              ]:
+                  if key in tokens:
+                      flags[name] = True
+
+          if not any(flags.values()):
+              print("::error::未选中任何构建目标", file=sys.stderr)
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for k, v in flags.items():
+                  out.write(f"{k}={'true' if v else 'false'}\n")
+              out.write(f"macos_bins_run_id={bins_run_id}\n")
+
+          enabled = [k for k, v in flags.items() if v]
+          print(f"本次构建目标：{', '.join(enabled)}" + (f"（macOS 复用历史二进制：{bins_run_id}）" if bins_run_id else ""))
+          PY
+
   # ── macOS（双架构并行编译 → 合并通用安装包）────────────────────
   # 原先单 job 跑 `--target universal-apple-darwin` 会在一台机器上串行编两遍
   # Rust（arm64 + x64，共 25~34 分钟）。改为拆成两台并行各自编译，再由下面的
@@ -127,6 +230,8 @@ jobs:
   # 产物名、包结构与用户下载体验完全不变，总耗时缩短近一半。
   macos-build:
     name: macos-build (${{ matrix.arch }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.macos_build == 'true' }}
     # 使用 macos-15-intel 避开 macos-latest / macos-26 所在的 arm64 拥堵池：
     # GitHub 将 macos-latest 指向 macos-26 后，arm64 池高峰期常连续排队
     # 15 分钟抢不到机器直接失败；Intel 池是独立物理机群（4 核 14 GB 内存、
@@ -182,10 +287,17 @@ jobs:
           name: macos-bin-${{ matrix.arch }}
           path: target/${{ matrix.target }}/release/agent2api
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
 
   macos:
-    needs: [macos-build]
+    needs: [plan, macos-build]
+    if: >-
+      always() && needs.plan.result == 'success'
+      && needs.plan.outputs.macos_bundle == 'true'
+      && (needs.plan.outputs.macos_build != 'true' || needs.macos-build.result == 'success')
+    permissions:
+      contents: read
+      actions: read
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
@@ -203,15 +315,35 @@ jobs:
       - name: 安装 Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: 下载 arm64 可执行文件
+      - name: 下载 arm64 可执行文件（本轮构建）
+        if: ${{ needs.plan.outputs.macos_bins_run_id == '' }}
         uses: actions/download-artifact@v8
         with:
           name: macos-bin-arm64
           path: macos-bins/arm64
 
-      - name: 下载 x64 可执行文件
+      - name: 下载 x64 可执行文件（本轮构建）
+        if: ${{ needs.plan.outputs.macos_bins_run_id == '' }}
         uses: actions/download-artifact@v8
         with:
+          name: macos-bin-x64
+          path: macos-bins/x64
+
+      - name: 复用历史 arm64 可执行文件
+        if: ${{ needs.plan.outputs.macos_bins_run_id != '' }}
+        uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ needs.plan.outputs.macos_bins_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          name: macos-bin-arm64
+          path: macos-bins/arm64
+
+      - name: 复用历史 x64 可执行文件
+        if: ${{ needs.plan.outputs.macos_bins_run_id != '' }}
+        uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ needs.plan.outputs.macos_bins_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           name: macos-bin-x64
           path: macos-bins/x64
 
@@ -290,6 +422,8 @@ jobs:
 
   # ── Windows ─────────────────────────────────────────────────
   windows:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.windows == 'true' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -344,6 +478,8 @@ jobs:
   # 差别太大（目标格式、图标格式、依赖声明各不同），挤在一个文件里会让
   # 每个平台都要读一整套无关字段。
   linux-desktop:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.linux_desktop == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -423,6 +559,8 @@ jobs:
   #   · bundle 阶段是 FROM scratch + 纯 COPY，导出时不进 QEMU。
   # 缓存与 docker.yml 共用同一个 gha scope：依赖桩层已在那边暖过。
   linux-server:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.linux_server == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -492,6 +630,8 @@ jobs:
   # 为什么不走 Dockerfile：Windows 容器镜像不能跑 Linux 构建，且
   # windows-latest runner 原生就能编，没必要多一层。
   windows-server:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.windows_server == 'true' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -569,6 +709,8 @@ jobs:
   # 时样式解析不到，构建出的 mobile.css 会缺一大块 —— 与
   # frontend-artifacts.yml 里同一条注意事项。
   android:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.android == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -730,6 +872,8 @@ jobs:
   # 1.0 / 1，保证与 tag 逐字一致（beta 后缀也能带上）。CFBundleVersion 只允许
   # 数字与点，所以预发布后缀只进 MARKETING_VERSION，build number 用折算整数。
   ios:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.ios == 'true' }}
     # Capacitor 8 需要 Xcode 26+，选用 macos-26-intel 兼顾 Xcode 26 与独立 Intel 池
     runs-on: macos-26-intel
     steps:

@@ -1,5 +1,7 @@
 import argparse
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -12,18 +14,93 @@ from website_release_common import (
 
 
 SOURCE_REPO = "aimod-cc/Agent2API"
+RELEASE_ARTIFACT_NAMES = {
+    "windows-nsis",
+    "macos-universal",
+    "linux-desktop",
+    "linux-server-amd64",
+    "linux-server-arm64",
+    "windows-server-amd64",
+    "android-apk",
+    "ios-ipa",
+}
 
 
-def validate_run(run_id):
+def parse_overlay_run_ids(raw):
+    if not raw or not raw.strip():
+        return []
+    ids = [part.strip() for part in re.split(r"[\s,]+", raw.strip()) if part.strip()]
+    for run_id in ids:
+        if not run_id.isdigit() or not 0 < int(run_id) < 10 ** 20:
+            raise RuntimeError(f"补跑构建编号无效：{run_id}")
+    return ids
+
+
+def validate_single_run(repo, run_id, require_success=True):
     if not run_id.isdigit() or not 0 < int(run_id) < 10 ** 20:
-        raise RuntimeError("请提供有效的原始构建编号")
-    repo = repository()
+        raise RuntimeError(f"请提供有效的 Release 构建编号：{run_id}")
     run = gh_api(f"repos/{repo}/actions/runs/{run_id}")
-    if (run.get("repository", {}).get("full_name") != repo or run.get("head_branch") != "main"
-        or run.get("path") != ".github/workflows/release.yml" or run.get("conclusion") != "success"
+    if (run.get("repository", {}).get("full_name") != repo
+        or run.get("head_branch") != "main"
+        or run.get("path") != ".github/workflows/release.yml"
+        or run.get("status") != "completed"
         or run.get("event") not in ("repository_dispatch", "workflow_dispatch")):
-        raise RuntimeError("只能发布指定构建仓库 main 分支上成功完成的 Release 构建")
-    summary(f"原始构建已核对：{run_id}")
+        raise RuntimeError(f"构建 {run_id} 不是本仓库 main 分支上已完成的 Release 工作流")
+    if require_success and run.get("conclusion") != "success":
+        raise RuntimeError(f"构建 {run_id} 未成功完成（结果：{run.get('conclusion')}），拒绝发布")
+    return run
+
+
+def validate_run(run_id, overlay_raw=""):
+    repo = repository()
+    overlays = parse_overlay_run_ids(overlay_raw)
+    if overlays:
+        base_run = validate_single_run(repo, run_id, require_success=False)
+        summary(f"基础构建已核对（允许补跑叠加）：{run_id}（状态：{base_run.get('conclusion')}）")
+        for overlay_id in overlays:
+            if overlay_id == run_id:
+                raise RuntimeError("补跑构建编号不能与原始构建编号相同")
+            validate_single_run(repo, overlay_id, require_success=True)
+            summary(f"单平台补跑构建已核对通过：{overlay_id}")
+    else:
+        validate_single_run(repo, run_id, require_success=True)
+        summary(f"原始构建已核对：{run_id}")
+
+
+def apply_overlays(directory, overlay_raw):
+    repo = repository()
+    overlays = parse_overlay_run_ids(overlay_raw)
+    if not overlays:
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    for overlay_id in overlays:
+        validate_single_run(repo, overlay_id, require_success=True)
+        data = gh_api(f"repos/{repo}/actions/runs/{overlay_id}/artifacts?per_page=100")
+        matched = [
+            item["name"]
+            for item in data.get("artifacts", [])
+            if not item.get("expired") and item.get("name") in RELEASE_ARTIFACT_NAMES
+        ]
+        if not matched:
+            raise RuntimeError(f"补跑构建 {overlay_id} 未产出任何可发布的平台附件（可选：{', '.join(sorted(RELEASE_ARTIFACT_NAMES))}）")
+        for name in matched:
+            target = directory / name
+            if target.exists():
+                shutil.rmtree(target)
+            target.mkdir(parents=True, exist_ok=True)
+            command = [
+                "gh", "run", "download", overlay_id,
+                "--repo", repo,
+                "--name", name,
+                "--dir", str(target),
+            ]
+            result = subprocess.run(command, capture_output=True, timeout=600)
+            if result.returncode:
+                raise RuntimeError(
+                    f"下载补跑产物 {overlay_id}/{name} 失败："
+                    + redact(result.stderr.decode("utf-8", errors="replace"))
+                )
+            summary(f"已叠加单平台补跑产物：{overlay_id} → {name}")
 
 
 def artifacts(directory, tag):
@@ -117,14 +194,21 @@ def publish(args, mirror=False):
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("validate-run").add_argument("--run-id", required=True)
+    validate_cmd = commands.add_parser("validate-run")
+    validate_cmd.add_argument("--run-id", required=True)
+    validate_cmd.add_argument("--overlay-run-ids", default="")
+    overlay_cmd = commands.add_parser("apply-overlays")
+    overlay_cmd.add_argument("--directory", type=Path, required=True)
+    overlay_cmd.add_argument("--overlay-run-ids", required=True)
     for name in ("publish", "mirror"):
         command = commands.add_parser(name)
         command.add_argument("--tag", required=True)
         command.add_argument("--directory", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "validate-run":
-        validate_run(args.run_id)
+        validate_run(args.run_id, args.overlay_run_ids)
+    elif args.command == "apply-overlays":
+        apply_overlays(args.directory, args.overlay_run_ids)
     else:
         publish(args, mirror=args.command == "mirror")
 

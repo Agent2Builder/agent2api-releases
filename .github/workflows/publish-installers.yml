@@ -10,8 +10,13 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: '成功的原始 Release 构建编号'
+        description: '原始 Release 构建编号（单跑发布时须成功；搭配 overlay_run_ids 拼包时允许含单个失败平台）'
         required: true
+        type: string
+      overlay_run_ids:
+        description: '可选：单平台补跑成功的 Release 构建编号（多个用逗号分隔），按顺序替换原始构建的对应平台产物'
+        required: false
+        default: ''
         type: string
       tag:
         description: '版本 tag（留空则从产物文件名里取）'
@@ -34,6 +39,7 @@ permissions:
 env:
   SOURCE_REPO: aimod-cc/Agent2API
   RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+  OVERLAY_RUN_IDS: ${{ inputs.overlay_run_ids || '' }}
   GIVEN_TAG: ${{ inputs.tag }}
   ONLY: ${{ inputs.only }}
 
@@ -57,10 +63,10 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - name: 核对原始构建
+      - name: 核对原始构建与补跑构建
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 .github/scripts/github-release.py validate-run --run-id "$RUN_ID"
+        run: python3 .github/scripts/github-release.py validate-run --run-id "$RUN_ID" --overlay-run-ids "$OVERLAY_RUN_IDS"
 
       - name: 校验官网发布连接
         if: ${{ env.ONLY != 'mirror' }}
@@ -76,6 +82,12 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           pattern: '{windows-nsis,macos-universal,linux-desktop,linux-server-amd64,linux-server-arm64,windows-server-amd64,android-apk,ios-ipa}'
           path: dist
+
+      - name: 叠加单平台补跑产物
+        if: ${{ env.ONLY != 'website' && env.OVERLAY_RUN_IDS != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/github-release.py apply-overlays --directory dist --overlay-run-ids "$OVERLAY_RUN_IDS"
 
       - name: 清点文件并确定版本
         id: assets
