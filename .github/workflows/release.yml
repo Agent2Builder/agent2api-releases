@@ -64,12 +64,14 @@ name: Release
 # （甚至因为找不到 lock 文件而直接报错）。
 #
 # ── 签名 ──────────────────────────────────────────────────────
-# 桌面端默认**不签名**（ad-hoc）。macOS 上未签名的应用 Gatekeeper 会拦下，
-# 用户需要在「系统设置 → 隐私与安全性」里手动放行一次。要消除这一步需要
-# Apple Developer 账号（$99/年）做 Developer ID 签名 + 公证，届时在仓库里配
-# APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY /
-# APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID 这几个 secret 即可，
-# tauri-action 与 tauri CLI 会自动完成签名与公证。
+# 桌面端未配置 Apple 证书时默认执行 **ad-hoc 签名**（`signingIdentity: "-"` 且
+# `hardenedRuntime: false`），并合并 `src-tauri/Info.plist` 的本地网络权限说明，
+# 避免 macOS 15+ 因应用完全未签名导致 NECP 静默拦截局域网连接（Issue #1129）。
+# ad-hoc 签名不能跳过首次打开的 Gatekeeper 拦截，用户仍需在「系统设置 → 隐私与安全性」
+# 手动放行一次；升级后若局域网权限失效，重新切换一次「本地网络」开关即可。
+# 要彻底消除首次放行并让升级后权限自动继承，需要 Apple Developer 账号（$99/年）做
+# Developer ID 签名 + 公证，在本仓库配齐 APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD /
+# APPLE_SIGNING_IDENTITY / APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID 即可自动切换。
 #
 # APK 则**必须签名**（Android 不接受未签名的 release 包），密钥与密码不入库
 # （见 .gitignore），由下面 android job 从四个 secret 还原：
@@ -229,7 +231,46 @@ jobs:
 
       - name: 打包 macOS 通用安装包
         working-directory: desktop-tauri
-        run: ./node_modules/.bin/tauri bundle --target universal-apple-darwin --ci
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          BUNDLE_ARGS=(--target universal-apple-darwin --ci)
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            echo "检测到正式 Apple 证书，执行 Developer ID 签名与公证流程"
+            if [ -f "src-tauri/Entitlements.plist" ]; then
+              BUNDLE_ARGS+=(--config '{"bundle":{"macOS":{"hardenedRuntime":true,"entitlements":"Entitlements.plist"}}}')
+            fi
+          elif [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ "${APPLE_SIGNING_IDENTITY}" != "-" ]; then
+            echo "检测到显式 APPLE_SIGNING_IDENTITY，按指定身份签名"
+            if [ -f "src-tauri/Entitlements.plist" ]; then
+              BUNDLE_ARGS+=(--config '{"bundle":{"macOS":{"hardenedRuntime":true,"entitlements":"Entitlements.plist"}}}')
+            fi
+          else
+            # 未配正式 Apple 证书时执行完整 ad-hoc 签名并关闭 hardenedRuntime（避免内置 Wasmtime JIT 被拦截），
+            # 满足 macOS 15+ 本地网络权限签名绑定要求（Issue #1129）。
+            echo "未配置 Apple 证书，执行 ad-hoc 签名打包"
+            BUNDLE_ARGS+=(--config '{"bundle":{"macOS":{"signingIdentity":"-","hardenedRuntime":false}}}')
+          fi
+          ./node_modules/.bin/tauri bundle "${BUNDLE_ARGS[@]}"
+
+      - name: 校验 macOS 签名与本地网络权限声明
+        run: |
+          set -euo pipefail
+          APP_PATH="target/universal-apple-darwin/release/bundle/macos/Agent2API.app"
+          test -d "${APP_PATH}"
+          if [ -f "desktop-tauri/src-tauri/Info.plist" ]; then
+            DESC=$(plutil -extract NSLocalNetworkUsageDescription raw "${APP_PATH}/Contents/Info.plist")
+            echo "NSLocalNetworkUsageDescription=${DESC}"
+            test -n "${DESC}"
+          fi
+          codesign -dv --verbose=2 "${APP_PATH}"
+          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
 
       - name: 上传产物
         uses: actions/upload-artifact@v7
