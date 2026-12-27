@@ -1,0 +1,51 @@
+name: cache-cleanup
+
+# 自动清理本仓库被新版本替代的历史 Actions 缓存，避免触达 10 GB 上限后
+# 触发 GitHub LRU 驱逐、导致 macOS / Windows 桌面端 Rust 缓存频繁冷编译。
+
+on:
+  workflow_run:
+    workflows: ["Release", "docker"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    # 每天北京时间 04:30 巡检一次，兜底回收孤立缓存
+    - cron: '30 20 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '仅预览将要清理的缓存（不实际删除）'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: cache-cleanup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 清理过期缓存
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          ARGS=(--repo "${GITHUB_REPOSITORY}" --max-gb 7.5)
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python3 .github/scripts/prune-caches.py "${ARGS[@]}"

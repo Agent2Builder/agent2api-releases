@@ -557,7 +557,9 @@ jobs:
   #   · 产物与镜像里的可执行文件**同源同工具链**，glibc 版本天然对齐
   #     （不变量见 Dockerfile 的 bundle 阶段）；
   #   · bundle 阶段是 FROM scratch + 纯 COPY，导出时不进 QEMU。
-  # 缓存与 docker.yml 共用同一个 gha scope：依赖桩层已在那边暖过。
+  # 不再向 GitHub Actions Cache 导出 BuildKit 缓存：Linux 服务端在 ubuntu 上
+  # 冷编译仅需 7~8 分钟（远快于桌面端），向 GHA 写 mode=max 会额外塞入数 GB
+  # 难以跨版本复用的中间层缓存，挤占 10 GB 配额导致 macOS / Windows 缓存被驱逐。
   linux-server:
     needs: [plan]
     if: ${{ needs.plan.outputs.linux_server == 'true' }}
@@ -580,8 +582,6 @@ jobs:
             --platform linux/${{ matrix.arch }} \
             --target bundle \
             --output type=local,dest=out \
-            --cache-from type=gha \
-            --cache-to type=gha,mode=max \
             .
 
       - name: 打包并生成校验和

@@ -488,8 +488,6 @@ jobs:
             --platform linux/${{ matrix.arch }} \
             --target bundle \
             --output type=local,dest=out \
-            --cache-from type=gha \
-            --cache-to type=gha,mode=max \
             .
 
       - name: 打包并生成校验和

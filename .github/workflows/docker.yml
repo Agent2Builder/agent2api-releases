@@ -40,8 +40,11 @@ name: docker
 # setup-qemu-action，也没有 QEMU 模拟下 Rust 编译慢几十倍的问题。
 #
 # ── 缓存 ─────────────────────────────────────────────────────
-# type=gha 把 BuildKit 缓存挂到 Actions cache：Dockerfile 的「桩依赖层」
-# 首次编完整棵依赖树后落缓存，之后每次构建直接命中，只剩源码层重编。
+# 仅使用 mode=min 缓存最终运行时镜像层（约 100~150 MB），并用独立 scope=docker
+# 隔离：此前 mode=max 会把 builder 阶段的 Rust target 目录整层打进缓存
+# （单次发版上传约 1.37 GB、耗时 4 分钟以上，累计占掉 3.5 GB），且每次发版
+# 递增 Cargo.toml / Cargo.lock 版本号本就会让依赖桩层失效，反而把仓库 10 GB
+# 缓存配额撑满、挤掉最耗时的 macOS / Windows 桌面端 Rust 缓存。
 # 两个 registry 在**同一次构建**里推送（不是构建两遍）：镜像目标是一份
 # 清单，build-push 一次构建、给每个目标打同一套 tag。
 #
@@ -204,5 +207,5 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=docker
+          cache-to: type=gha,mode=min,scope=docker,ignore-error=true
